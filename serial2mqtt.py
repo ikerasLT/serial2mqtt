@@ -27,10 +27,15 @@ baud_rate = int(os.getenv('BAUD_RATE', 115200))
 logger.info("Connecting to Serial on Port: %s,at Baud Rate: %d", usb_port, baud_rate)
 ser = serial.Serial(usb_port, baud_rate)
 
-# MQTT subscription channels
-subscribed_channels = [
-    'homeassistant/sensor/esp_test_board/state',
-]
+# MQTT subscription channels - read from Home Assistant addon config
+subscribe_to_channels_env = os.getenv('SUBSCRIBE_TO_CHANNELS', '[]')
+try:
+    subscribed_channels = json.loads(subscribe_to_channels_env) if subscribe_to_channels_env else []
+except json.JSONDecodeError:
+    logger.warning("Failed to parse subscribe_to_channels config, using empty list")
+    subscribed_channels = []
+
+logger.info("Configured subscription channels: %s", subscribed_channels)
 
 # MQTT callback functions
 def on_connect(client, userdata, flags, rc):
