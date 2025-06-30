@@ -27,6 +27,40 @@ baud_rate = int(os.getenv('BAUD_RATE', 115200))
 logger.info("Connecting to Serial on Port: %s,at Baud Rate: %d", usb_port, baud_rate)
 ser = serial.Serial(usb_port, baud_rate)
 
+# MQTT subscription channels
+subscribed_channels = [
+    'homeassistant/sensor/esp_test_board/state',
+]
+
+# MQTT callback functions
+def on_connect(client, userdata, flags, rc):
+    """Callback for when the client receives a CONNACK response from the server."""
+    if rc == 0:
+        logger.info("Connected to MQTT Broker successfully")
+        # Subscribe to all channels in subscribed_channels
+        for channel in subscribed_channels:
+            client.subscribe(channel)
+            logger.info("Subscribed to channel: %s", channel)
+    else:
+        logger.error("Failed to connect to MQTT Broker, return code %d", rc)
+
+def on_message(client, userdata, msg):
+    """Callback for when a PUBLISH message is received from the server."""
+    channel = msg.topic
+    message = msg.payload.decode('utf-8')
+    logger.info("Received MQTT message from %s: %s", channel, message)
+
+    # Send message to serial
+    send_to_serial(channel, message)
+
+def send_to_serial(channel: str, message: str):
+    """Send a formatted message to the serial port."""
+    try:
+        formatted_message = f"{channel}: {message}\n"
+        ser.write(formatted_message.encode('utf-8'))
+        logger.info("Sent to serial: %s", formatted_message.strip())
+    except Exception as e:
+        logger.error("Error sending to serial: %s", e)
 
 # establish a mqtt connection
 mqtt_broker = os.getenv('MQTT_BROKER', "your_mqtt_broker_ip")
@@ -36,19 +70,22 @@ mqtt_password = os.getenv('MQTT_PASSWORD', "mqtt_password")
 mqtt_topic_prefix = os.getenv('MQTT_TOPIC_PREFIX', "homeassistant/sensor/esp")
 mqtt_client = mqtt.Client('serial2mqtt')
 mqtt_client.username_pw_set(mqtt_user, mqtt_password)
+mqtt_client.on_connect = on_connect
+mqtt_client.on_message = on_message
 mqtt_client.on_disconnect = lambda client, userdata, rc: logger.error("Disconnected from MQTT Broker: %s", rc)
 
 logger.info("Connecting to MQTT Broker: %s, Port: %d", mqtt_broker, mqtt_port)
 mqtt_client.connect(mqtt_broker, mqtt_port, 60)
+mqtt_client.loop_start()  # Start the MQTT loop in a separate thread
 
 autodiscovery_sent = []
 
-# read from serial
 def read_serial():
+    """Read data from the serial port."""
     try:
         line = ser.readline().decode('utf-8').strip()
-        logger.info("Received: %s", line)
-        return line
+        logger.info("Received line: %s", line)
+        return line if line else None
     except Exception as e:
         logger.error("Error reading from serial: %s", e)
         return None
