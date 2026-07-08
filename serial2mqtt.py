@@ -85,17 +85,6 @@ mqtt_client.loop_start()  # Start the MQTT loop in a separate thread
 
 autodiscovery_sent = []
 
-def read_serial():
-    """Read data from the serial port."""
-    try:
-        line = ser.readline().decode('utf-8').strip()
-        logger.info("Received line: %s", line)
-        return line if line else None
-    except Exception as e:
-        logger.error("Error reading from serial: %s", e)
-        return None
-
-
 def parse_channel(payload):
     return payload.get("unique_id")
 
@@ -134,27 +123,104 @@ def send_autodiscovery(channel, autodiscovery):
         return
 
     topic = f"{mqtt_topic_prefix}/{channel}/config"
-    response = mqtt_client.publish(topic, json.dumps(autodiscovery))
+    # retain so entities survive HA/broker restarts (discovery is deduped for the addon's lifetime)
+    response = mqtt_client.publish(topic, json.dumps(autodiscovery), retain=True)
     logger.info("Sent autodiscovery to topic: %s: %s", topic, autodiscovery)
     autodiscovery_sent.append(channel)
 
 # send mqtt data
 def send_data(channel, value):
     topic = f"{mqtt_topic_prefix}/{channel}/state"
-    response = mqtt_client.publish(topic, json.dumps(value), qos=0) # TODO: remove qos=0 once fixed in firmware
+    # strings go raw — json.dumps would add literal quotes and break HA state matching
+    payload = value if isinstance(value, str) else json.dumps(value)
+    # retain so the first state after discovery isn't lost and values survive HA restarts
+    response = mqtt_client.publish(topic, payload, qos=0, retain=True) # TODO: remove qos=0 once fixed in firmware
     logger.info("Sent data to topic: %s, %s", topic, value)
+
+def parse_log_message(data: str) -> tuple:
+    """Parse log messages in format LOG::{LOG_LEVEL}::log message"""
+    if data.startswith("LOG::"):
+        parts = data.split("::", 2)
+        if len(parts) == 3:
+            log_level = parts[1].upper()
+            log_message = parts[2]
+            return log_level, log_message
+    return None, None
+
+def send_log_to_homeassistant(log_level: str, log_message: str):
+    """Process log message from serial device using Python logging"""
+    # Map log levels to Python logging levels
+    level_mapping = {
+        'DEBUG': logging.DEBUG,
+        'INFO': logging.INFO,
+        'WARNING': logging.WARNING,
+        'WARN': logging.WARNING,
+        'ERROR': logging.ERROR,
+        'CRITICAL': logging.CRITICAL,
+        'FATAL': logging.CRITICAL
+    }
+
+    python_level = level_mapping.get(log_level, logging.INFO)
+
+    # Log the message from the serial device with appropriate level
+    logger.log(python_level, "Serial device: %s", log_message)
+
+def read_serial():
+    """Read data from the serial port with better error handling."""
+    try:
+        if ser.in_waiting > 0:
+            line = ser.readline().decode('utf-8', errors='ignore').strip()
+            if line and len(line) > 1:  # Ignore single characters that might be noise
+                logger.debug("Received line: %s", line)
+                return line
+        return None
+    except UnicodeDecodeError:
+        logger.warning("Failed to decode serial data, skipping")
+        # Clear the buffer to prevent continuous errors
+        ser.reset_input_buffer()
+        return None
+    except Exception as e:
+        logger.error("Error reading from serial: %s", e)
+        return None
+
+# Track consecutive non-JSON messages to prevent spam
+consecutive_non_json_count = 0
+MAX_CONSECUTIVE_NON_JSON = 5
 
 # main loop
 while True:
     try:
-        if ser.in_waiting > 0:
-            data = read_serial()
-            if data:
-                channel, autodiscovery, value = parse_data(data)
-                send_autodiscovery(channel, autodiscovery)
-                send_data(channel, value)
+        data = read_serial()
+        if data:
+            # Check if it's a log message first
+            log_level, log_message = parse_log_message(data)
+            if log_level and log_message:
+                # Handle log message
+                send_log_to_homeassistant(log_level, log_message)
+                consecutive_non_json_count = 0  # Reset counter on valid message
+            else:
+                # Handle regular sensor data
+                try:
+                    channel, autodiscovery, value = parse_data(data)
+                    send_autodiscovery(channel, autodiscovery)
+                    send_data(channel, value)
+                    consecutive_non_json_count = 0  # Reset counter on valid JSON
+                except json.JSONDecodeError:
+                    consecutive_non_json_count += 1
+
+                    # Only log first few non-JSON messages to prevent spam
+                    if consecutive_non_json_count <= MAX_CONSECUTIVE_NON_JSON:
+                        logger.warning("Received non-JSON data that's not a log message: %s", data)
+                    elif consecutive_non_json_count == MAX_CONSECUTIVE_NON_JSON + 1:
+                        logger.warning("Suppressing further non-JSON warnings to prevent spam. Clearing serial buffer.")
+                        ser.reset_input_buffer()  # Clear buffer to stop the loop
+
+                    # If we have too many consecutive non-JSON messages, take a longer break
+                    if consecutive_non_json_count > MAX_CONSECUTIVE_NON_JSON:
+                        time.sleep(1)  # Longer sleep to let the serial device recover
 
     except Exception as e:
-        logger.error("Error: %s", e)
+        logger.error("Error in main loop: %s", e)
+        consecutive_non_json_count = 0
 
-    time.sleep(1)
+    time.sleep(0.1)  # Reduced sleep time for better responsiveness
