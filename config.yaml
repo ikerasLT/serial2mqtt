@@ -1,5 +1,5 @@
 name: serial2mqtt
-version: 1.2.3
+version: 1.2.4
 slug: serial2mqtt
 description: Serial to MQTT bridge
 arch:
